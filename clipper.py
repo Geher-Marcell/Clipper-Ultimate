@@ -3,15 +3,17 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import statistics
 import subprocess
+import sys
 import textwrap
 import threading
 import time
 import cv2
 from faster_whisper import WhisperModel
-from uploader import UploadManager, build_social_metadata
+from uploader import build_social_metadata
 
 # --- Configuration ---
 STREAM_URLS = [
@@ -25,6 +27,12 @@ STREAM_URLS = [
 WHISPER_MODEL_NAME = os.getenv("WHISPER_MODEL", "base.en")
 BURN_SUBTITLES = os.getenv("BURN_SUBTITLES", "true").lower() == "true"
 
+ONLY_GTA6 = os.getenv("ONLY_GTA6", "true").lower() == "true"
+GAME_FILTER_PATTERN = re.compile(
+    os.getenv("GAME_FILTER_REGEX", r"^Grand Theft Auto VI$"),
+    re.IGNORECASE,
+)
+
 INITIAL_THRESHOLD = float(os.getenv("SCORE_THRESHOLD", "65"))
 MIN_THRESHOLD = 52.0
 MAX_THRESHOLD = 88.0
@@ -32,6 +40,8 @@ TARGET_CLIPS_PER_HOUR = 3.0
 
 BASE_BUFFER_DIR = "/app/data/buffer"
 CLIPS_DIR = "/app/data/clips"
+UPLOAD_DIR = "/app/data/upload"
+AUTO_ENQUEUE = os.getenv("AUTO_ENQUEUE", "false").lower() == "true"
 FONT_PATH = "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
 
 SEGMENT_TIME = 4
@@ -84,49 +94,17 @@ HOOK_BOOST_WORDS = {
     "happened", "stop", "impossible", "bro", "survived", "missed", "stolen",
 }
 
-STOPWORDS = {
-    "the",
-    "and",
-    "that",
-    "this",
-    "what",
-    "with",
-    "for",
-    "you",
-    "are",
-    "bro",
-    "nah",
-    "omg",
-    "wtf",
-    "lol",
-    "lmao",
-    "kekw",
-    "lul",
-    "lulw",
-    "omegalul",
-    "pog",
-    "poggers",
-    "icant",
-    "aware",
-    "yes",
-    "not",
-    "can",
-    "just",
-    "like",
-}
-
 os.makedirs(BASE_BUFFER_DIR, exist_ok=True)
 os.makedirs(CLIPS_DIR, exist_ok=True)
 
 print(
     f"[INIT] Loading Faster-Whisper ({WHISPER_MODEL_NAME}) on CUDA for"
-    f" {len(STREAM_URLS)} streams..."
+    f" {len(STREAM_URLS)} streams (ONLY_GTA6={ONLY_GTA6})..."
 )
 whisper_model = WhisperModel(
     WHISPER_MODEL_NAME, device="cuda", compute_type="float16"
 )
 gpu_lock = threading.Lock()
-uploader = UploadManager()
 
 _cascade_cls = getattr(cv2, "CascadeClassifier", None)
 FACE_CASCADE = (
@@ -175,13 +153,13 @@ def transcribe_and_build_punchy_ass(mp4_path, ass_path, has_webcam=False):
 
   with gpu_lock:
     segments, _ = whisper_model.transcribe(
-        mp4_path, beam_size=2, vad_filter=True, word_timestamps=True
+        mp4_path, beam_size=2, vad_filter=True, word_timestamps=BURN_SUBTITLES
     )
     for seg in segments:
       seg_text = seg.text.strip()
       if seg_text:
         full_lines.append(seg_text)
-      if seg.words:
+      if BURN_SUBTITLES and seg.words:
         for w in seg.words:
           clean_w = w.word.strip()
           if clean_w:
@@ -190,6 +168,9 @@ def transcribe_and_build_punchy_ass(mp4_path, ass_path, has_webcam=False):
                 "start": float(w.start),
                 "end": float(w.end),
             })
+
+  if not BURN_SUBTITLES:
+    return " ".join(full_lines)
 
   chunks, current_chunk = [], []
   for w in words:
@@ -255,98 +236,101 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def generate_dynamic_title(channel, transcript, sample_chat_msgs):
-    """Dynamically builds a punchy title from the streamer's best spoken quote
-    or synthesizes a topic + chat-sentiment hook without any external AI/LLM.
-    """
-    clean_channel = channel.replace("_", " ").title()
-    chat_text = " ".join(sample_chat_msgs)
-    chat_low = chat_text.lower()
+  """Dynamically builds a punchy title from the streamer's best spoken quote
+  or synthesizes a topic + chat-sentiment hook without any external AI/LLM.
+  """
+  clean_channel = channel.replace("_", " ").title()
+  chat_text = " ".join(sample_chat_msgs)
+  chat_low = chat_text.lower()
 
-    # Extract meaningful keywords from chat to weight matching spoken phrases
-    chat_tokens = [
-        t for t in re.findall(r"\b[a-zA-Z0-9]{3,15}\b", chat_low)
-        if t not in EMOTES_AND_FILLER
-    ]
-    chat_counts = Counter(chat_tokens)
+  chat_tokens = [
+      t for t in re.findall(r"\b[a-zA-Z0-9]{3,15}\b", chat_low)
+      if t not in EMOTES_AND_FILLER
+  ]
+  chat_counts = Counter(chat_tokens)
 
-    # --- Strategy 1: Mine the sharpest 3-7 word spoken quote from Whisper ---
-    best_quote = ""
-    best_score = 0.0
+  best_quote = ""
+  best_score = 0.0
 
-    if transcript:
-        # Split on sentence boundaries and strong pauses
-        raw_clauses = re.split(r"[.!?\n]+|,\s+(?=(?:what|how|why|no|bro|wait|oh|are|did)\b)", transcript)
-        for clause in raw_clauses:
-            cleaned = re.sub(r"\s+", " ", clause).strip(" .,!?;:\"'()-")
-            words = cleaned.split()
-            if len(words) < 3:
-                continue
+  if transcript:
+    raw_clauses = re.split(
+        r"[.!?\n]+|,\s+(?=(?:what|how|why|no|bro|wait|oh|are|did)\b)",
+        transcript,
+    )
+    for clause in raw_clauses:
+      cleaned = re.sub(r"\s+", " ", clause).strip(" .,!?;:\"'()-")
+      words = cleaned.split()
+      if len(words) < 3:
+        continue
 
-            # Trim overly long sentences down to a crisp 6-word hook so it fits 9:16 intro cleanly
-            if len(words) > 7:
-                words = words[:6]
-                cleaned = " ".join(words)
+      if len(words) > 7:
+        words = words[:6]
+        cleaned = " ".join(words)
 
-            if len(cleaned) > 40:
-                continue
+      if len(cleaned) > 40:
+        continue
 
-            score = 1.0
-            lower_words = [w.lower().strip(".,!?\"'") for w in words]
+      score = 1.0
+      lower_words = [w.lower().strip(".,!?\"'") for w in words]
 
-            # Boost clauses containing high-emotion trigger words
-            score += sum(1.5 for w in lower_words if w in HOOK_BOOST_WORDS)
-            # Boost if the streamer said a word that Twitch chat was also spamming
-            score += sum(min(3.0, chat_counts[w] * 0.6) for w in lower_words if w in chat_counts)
-            # Sweet-spot length bonus (4 to 6 words)
-            if 4 <= len(words) <= 6:
-                score += 1.5
+      score += sum(1.5 for w in lower_words if w in HOOK_BOOST_WORDS)
+      score += sum(
+          min(3.0, chat_counts[w] * 0.6)
+          for w in lower_words
+          if w in chat_counts
+      )
+      if 4 <= len(words) <= 6:
+        score += 1.5
 
-            if score > best_score:
-                best_score = score
-                best_quote = cleaned
+      if score > best_score:
+        best_score = score
+        best_quote = cleaned
 
-    if best_quote and best_score >= 3.0:
-        # Capitalize first letter cleanly
-        formatted_quote = best_quote[0].upper() + best_quote[1:]
-        if not formatted_quote.endswith(("!", "?")):
-            formatted_quote += "!"
-        return f'"{formatted_quote}"'
+  if best_quote and best_score >= 3.0:
+    formatted_quote = best_quote[0].upper() + best_quote[1:]
+    if not formatted_quote.endswith(("!", "?")):
+      formatted_quote += "!"
+    return f'"{formatted_quote}"'
 
-    # --- Strategy 2: Synthesize Topic + Chat Sentiment when speech is non-verbal ---
-    transcript_tokens = [
-        t for t in re.findall(r"\b[a-zA-Z0-9]{3,15}\b", transcript.lower())
-        if t not in EMOTES_AND_FILLER
-    ]
-    combined_counts = chat_counts + Counter(transcript_tokens)
+  transcript_tokens = [
+      t for t in re.findall(r"\b[a-zA-Z0-9]{3,15}\b", transcript.lower())
+      if t not in EMOTES_AND_FILLER
+  ]
+  combined_counts = chat_counts + Counter(transcript_tokens)
 
-    # Detect dominant chat mood
-    if re.search(r"\b(?:kekw|omegalul|icant|lmao|lulw?|haha)\b", chat_low):
-        mood = "laugh"
-    elif re.search(r"\b(?:wtf|no\s+way|aware|cooked|pause|joever)\b|\?{3,}", chat_low):
-        mood = "shock"
-    else:
-        mood = "hype"
+  if re.search(r"\b(?:kekw|omegalul|icant|lmao|lulw?|haha)\b", chat_low):
+    mood = "laugh"
+  elif re.search(
+      r"\b(?:wtf|no\s+way|aware|cooked|pause|joever)\b|\?{3,}", chat_low
+  ):
+    mood = "shock"
+  else:
+    mood = "hype"
 
-    if combined_counts:
-        top_topic, freq = combined_counts.most_common(1)[0]
-        if freq >= 2:
-            topic_display = top_topic.upper() if len(top_topic) <= 4 else top_topic.capitalize()
-            if mood == "laugh":
-                return f"{clean_channel} has chat dying over {topic_display}"
-            if mood == "shock":
-                return f"{clean_channel} can't believe that {topic_display} play"
-            return f"{clean_channel}'s insane {topic_display} moment"
+  if combined_counts:
+    top_topic, freq = combined_counts.most_common(1)[0]
+    if freq >= 2:
+      topic_display = (
+          top_topic.upper() if len(top_topic) <= 4 else top_topic.capitalize()
+      )
+      if mood == "laugh":
+        return f"{clean_channel} has chat dying over {topic_display}"
+      if mood == "shock":
+        return f"{clean_channel} can't believe that {topic_display} play"
+      return f"{clean_channel}'s insane {topic_display} moment"
 
-    # --- Strategy 3: Pure mood fallback if zero keywords were spoken or typed ---
-    if mood == "laugh":
-        return f"{clean_channel} has chat losing it"
-    if mood == "shock":
-        return f"{clean_channel} leaves chat speechless"
-    return f"Peak cinema on {clean_channel}'s stream"
+  if mood == "laugh":
+    return f"{clean_channel} has chat losing it"
+  if mood == "shock":
+    return f"{clean_channel} leaves chat speechless"
+  return f"Peak cinema on {clean_channel}'s stream"
 
 
 def detect_webcam_box(mp4_path):
-  """Downscales 7 sampled frames to 640x360 for fast Haar Cascade webcam detection."""
+  """Samples 7 frames in a single forward pass for fast Haar Cascade webcam detection."""
+  if FACE_CASCADE is None:
+    return None
+
   cap = cv2.VideoCapture(mp4_path)
   if not cap.isOpened():
     return None
@@ -358,13 +342,20 @@ def detect_webcam_box(mp4_path):
     cap.release()
     return None
 
+  target_indices = {
+      int(total_frames * r) for r in (0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 0.9)
+  }
+  max_target = max(target_indices)
   det_w, det_h = 640, 360
   sx, sy = vid_w / det_w, vid_h / det_h
   detections = []
 
-  for ratio in (0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 0.9):
-    cap.set(cv2.CAP_PROP_POS_FRAMES, int(total_frames * ratio))
-    ok, frame = cap.read()
+  for frame_idx in range(max_target + 1):
+    if not cap.grab():
+      break
+    if frame_idx not in target_indices:
+      continue
+    ok, frame = cap.retrieve()
     if not ok:
       continue
     small_gray = cv2.cvtColor(
@@ -399,7 +390,6 @@ def detect_webcam_box(mp4_path):
   cam_x = int(max(0, min(vid_w - cam_w, (med_fx + med_fw / 2.0) - cam_w / 2.0)))
   cam_y = int(max(0, min(vid_h - cam_h, (med_fy + med_fh / 2.0) - cam_h * 0.45)))
 
-  # Snap cleanly to outer edges if within 3% margin
   if cam_x < vid_w * 0.03:
     cam_x = 0
   elif vid_w - (cam_x + cam_w) < vid_w * 0.03:
@@ -432,15 +422,15 @@ def render_vertical_clip(raw_mp4, final_mp4, ass_path, title_text, cam_box=None)
   if cam_box:
     cx, cy, cw, ch = cam_box
     layout_graph = (
-        "[0:v]split=2[game_src][cam_src];"
-        "[game_src]scale=-2:1280,crop=1080:1280[top_game];"
+        "[0:v]setpts=PTS-STARTPTS,split=2[game_src][cam_src];"
+        "[game_src]scale=1080:1280:force_original_aspect_ratio=increase,crop=1080:1280[top_game];"
         f"[cam_src]crop={cw}:{ch}:{cx}:{cy},scale=1080:640:force_original_aspect_ratio=increase,"
         "crop=1080:640[bot_cam];"
         "[top_game][bot_cam]vstack=inputs=2,split=2[base][blursrc];"
     )
   else:
     layout_graph = (
-        "[0:v]split=2[bg_raw][fg_raw];"
+        "[0:v]setpts=PTS-STARTPTS,split=2[bg_raw][fg_raw];"
         "[bg_raw]scale=1080:1920:force_original_aspect_ratio=increase,"
         "crop=1080:1920,gblur=sigma=40,eq=brightness=-0.15[bg];"
         "[fg_raw]scale=1080:-2[fg];"
@@ -460,7 +450,7 @@ def render_vertical_clip(raw_mp4, final_mp4, ass_path, title_text, cam_box=None)
   )
 
   encoders = (
-      ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "22"],
+      ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "22", "-b:v", "0"],
       ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22"],
   )
   try:
@@ -480,8 +470,14 @@ def render_vertical_clip(raw_mp4, final_mp4, ass_path, title_text, cam_box=None)
           "-map",
           "0:a?",
           *vcodec_args,
+          "-af",
+          "aresample=async=1:first_pts=0",
           "-c:a",
-          "copy",
+          "aac",
+          "-b:a",
+          "160k",
+          "-avoid_negative_ts",
+          "make_zero",
           final_mp4,
       ]
       if subprocess.run(cmd, check=False).returncode == 0:
@@ -513,23 +509,85 @@ class StreamWatcher:
     self.last_tune_time = time.time()
     self.last_clip_time = 0.0
 
+    self.is_target_game = not ONLY_GTA6
+    self.current_category = ""
+    self.current_stream_title = ""
+
   def start(self):
     threading.Thread(target=self.run_rolling_buffer, daemon=True).start()
     threading.Thread(target=self.monitor_chat, daemon=True).start()
     threading.Thread(target=self.monitor_segments, daemon=True).start()
 
+  def probe_stream(self):
+    """Checks if stream is live via streamlink --json and verifies its Twitch category."""
+    try:
+      probe = subprocess.run(
+          ["streamlink", "--json", self.stream_url],
+          capture_output=True,
+          text=True,
+          timeout=20,
+          check=False,
+      )
+      if probe.returncode != 0 or not probe.stdout.strip():
+        return False, False, "", ""
+
+      info = json.loads(probe.stdout)
+      streams = info.get("streams") or {}
+      if not streams:
+        return False, False, "", ""
+
+      meta = info.get("metadata") or {}
+      category = (meta.get("category") or "").strip()
+      title = (meta.get("title") or "").strip()
+
+      if not ONLY_GTA6:
+        return True, True, category, title
+
+      is_gta6 = bool(category and GAME_FILTER_PATTERN.search(category))
+      return True, is_gta6, category, title
+    except Exception:
+      return False, False, "", ""
+
   def run_rolling_buffer(self):
     playlist_path = os.path.join(self.buffer_dir, "stream.m3u8")
     segment_pattern = os.path.join(self.buffer_dir, "seg_%04d.ts")
+    last_skip_log = 0.0
 
     while True:
-      print(f"[{self.channel}][BUFFER] Connecting to {self.stream_url}...")
+      is_live, is_gta6, category, stream_title = self.probe_stream()
+      self.current_category = category
+      self.current_stream_title = stream_title
+
+      if not is_live:
+        self.is_target_game = False
+        time.sleep(45)
+        continue
+
+      if not is_gta6:
+        self.is_target_game = False
+        now = time.time()
+        if now - last_skip_log >= 300:
+          cat_display = category or "Uncategorized"
+          print(
+              f"[{self.channel}][FILTER] Live in '{cat_display}' (not GTA 6)"
+              " — skipping capture..."
+          )
+          last_skip_log = now
+        time.sleep(60)
+        continue
+
+      self.is_target_game = True
+      last_skip_log = 0.0
+      print(
+          f"[{self.channel}][BUFFER] Live playing '{category}'!"
+          f" Connecting to {self.stream_url}..."
+      )
       p1 = subprocess.Popen(
           [
               "streamlink",
               "--stdout",
               "--loglevel",
-              "warning",
+              "error",
               self.stream_url,
               "best",
           ],
@@ -560,19 +618,57 @@ class StreamWatcher:
           stdin=p1.stdout,
       )
       p1.stdout.close()
-      p2.wait()
+
+      switched_away = False
+      try:
+        while p2.poll() is None:
+          time.sleep(60)
+          if p2.poll() is not None:
+            break
+          if ONLY_GTA6:
+            still_live, still_gta6, new_cat, new_title = self.probe_stream()
+            if still_live:
+              self.current_category = new_cat
+              self.current_stream_title = new_title
+            if still_live and not still_gta6:
+              cat_display = new_cat or "Uncategorized"
+              print(
+                  f"[{self.channel}][FILTER] Category switched to"
+                  f" '{cat_display}' (not GTA 6) — stopping capture..."
+              )
+              switched_away = True
+              self.is_target_game = False
+              break
+      finally:
+        self.is_target_game = False
+        for proc in (p2, p1):
+          if proc.poll() is None:
+            proc.terminate()
+          try:
+            proc.wait(timeout=5)
+          except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
       shutil.rmtree(self.buffer_dir, ignore_errors=True)
       os.makedirs(self.buffer_dir, exist_ok=True)
-      print(
-          f"[{self.channel}][BUFFER] Offline or disconnected. Retrying in 30s..."
-      )
-      time.sleep(30)
+      if switched_away:
+        time.sleep(30)
+      else:
+        print(
+            f"[{self.channel}][BUFFER] Stream ended. Retrying in 30s..."
+        )
+        time.sleep(30)
 
   def monitor_chat(self):
     while True:
+      if ONLY_GTA6 and not self.is_target_game:
+        time.sleep(2)
+        continue
+
       sock = socket.socket()
       try:
-        sock.settimeout(60)
+        sock.settimeout(15)
         sock.connect(("irc.chat.twitch.tv", 6667))
         sock.send(b"PASS oauth:SCHMOOPIIE\r\n")
         sock.send(b"NICK justinfan54321\r\n")
@@ -581,7 +677,20 @@ class StreamWatcher:
 
         buf = ""
         while True:
-          data = sock.recv(4096).decode("utf-8", errors="ignore")
+          if ONLY_GTA6 and not self.is_target_game:
+            print(
+                f"[{self.channel}][CHAT] Leaving #{self.channel} (not playing"
+                " GTA 6)."
+            )
+            with self.lock:
+              self.chat_events.clear()
+            break
+
+          try:
+            data = sock.recv(4096).decode("utf-8", errors="ignore")
+          except socket.timeout:
+            continue
+
           if not data:
             raise ConnectionError("IRC closed")
           buf += data
@@ -598,7 +707,8 @@ class StreamWatcher:
                 while self.chat_events and self.chat_events[0][0] < now - 120:
                   self.chat_events.popleft()
       except Exception as e:
-        print(f"[{self.channel}][CHAT] Reconnecting ({e})...")
+        if not ONLY_GTA6 or self.is_target_game:
+          print(f"[{self.channel}][CHAT] Reconnecting ({e})...")
         time.sleep(5)
       finally:
         sock.close()
@@ -637,7 +747,6 @@ class StreamWatcher:
     ratio = current / max(mean, 1.0)
     hype_density = hype_recent / max(1, raw_recent)
 
-    # Trigger on a message-rate surge OR when >= 40% of active chat is hype emotes/caps
     if z_score < 0.8 and ratio < 1.25 and hype_density < 0.40:
       return 0.0, raw_recent, chat_confidence
 
@@ -666,7 +775,11 @@ class StreamWatcher:
         [
             "ffmpeg",
             "-hide_banner",
+            "-threads",
+            "1",
             "-vn",
+            "-sn",
+            "-dn",
             "-i",
             seg_path,
             "-af",
@@ -710,7 +823,6 @@ class StreamWatcher:
         else 0.0
     )
 
-    # Gate GPU Whisper: skip transcription if max_speech cannot push total_score over threshold
     transcript = ""
     speech_score = 0.0
     if (pre_score + audio_score + action_score + max_speech) >= (
@@ -784,9 +896,12 @@ class StreamWatcher:
     subprocess.run(
         [
             "ffmpeg",
+            "-y",
             "-hide_banner",
             "-loglevel",
             "error",
+            "-fflags",
+            "+genpts+discardcorrupt",
             "-f",
             "concat",
             "-safe",
@@ -795,10 +910,13 @@ class StreamWatcher:
             concat_path,
             "-c",
             "copy",
+            "-avoid_negative_ts",
+            "make_zero",
             raw_mp4,
         ],
         check=False,
     )
+
     if os.path.exists(concat_path):
       os.remove(concat_path)
     if not os.path.exists(raw_mp4):
@@ -840,12 +958,30 @@ class StreamWatcher:
         f"[{self.channel}][SAVED CLIP] {final_mp4} | Title: \"{hook_title}\" |"
         f" Tags: {' '.join(social_meta['hashtags'])}"
     )
-    # Approved clips are moved to data/upload/ via review_clips.py
-    uploader.enqueue(final_mp4, social_meta)
+
+    if AUTO_ENQUEUE and os.path.exists(final_mp4):
+      os.makedirs(UPLOAD_DIR, exist_ok=True)
+      dest = os.path.join(UPLOAD_DIR, os.path.basename(final_mp4))
+      if not os.path.exists(dest):
+        shutil.copy2(final_mp4, dest)
+        print(
+            f"[{self.channel}][ENQUEUED] Copied"
+            f" {os.path.basename(final_mp4)} to {UPLOAD_DIR}"
+        )
+    else:
+      print(
+          f"[{self.channel}][READY] Approve via review_clips.py (or move to"
+          " data/upload) to publish."
+      )
 
   def monitor_segments(self):
     processed = set()
     while True:
+      if ONLY_GTA6 and not self.is_target_game:
+        processed.clear()
+        time.sleep(1.0)
+        continue
+
       try:
         files = get_sorted_segments(self.buffer_dir)
         completed = files[:-1] if len(files) > 1 else []
@@ -886,6 +1022,8 @@ class StreamWatcher:
             ts_str = time.strftime("%Y%m%d_%H%M%S")
             metadata = {
                 "channel": self.channel,
+                "game_category": self.current_category,
+                "stream_title": self.current_stream_title,
                 "timestamp": ts_str,
                 "stream_url": self.stream_url,
                 "mode": mode_tag,
@@ -914,6 +1052,13 @@ class StreamWatcher:
 
 
 if __name__ == "__main__":
+  def _handle_exit(signum, frame):
+    print("[SHUTDOWN] Stopping clipper...")
+    sys.exit(0)
+
+  signal.signal(signal.SIGTERM, _handle_exit)
+  signal.signal(signal.SIGINT, _handle_exit)
+
   watchers = [StreamWatcher(url) for url in STREAM_URLS]
   for w in watchers:
     w.start()

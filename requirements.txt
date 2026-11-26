@@ -1,0 +1,17 @@
+numpy<2
+streamlink
+faster-whisper
+instagrapi
+playwright
+google-api-python-client
+google-auth-oauthlib
+Pillow
+imageio-ffmpeg
+
+# Headless OpenCV (required by clipper.py inside Docker).
+# For the desktop reviewer GUI (review_clips.py), use opencv-python instead:
+#   pip install opencv-python
+opencv-python-headless
+
+# Optional: audio playback in the reviewer GUI (review_clips.py)
+# pygame

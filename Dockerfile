@@ -16,11 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libasound2 \
     libgbm1 \
     libxshmfence1 \
-    wget \
     ca-certificates \
-    && wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
-    && apt-get install -y --no-install-recommends ./google-chrome-stable_current_amd64.deb \
-    && rm -f google-chrome-stable_current_amd64.deb \
     && rm -rf /var/lib/apt/lists/*
 
 # Upgrade Ubuntu 22.04's default pip (22.0.2) so modern wheels resolve cleanly
@@ -33,12 +29,14 @@ RUN pip3 install --no-cache-dir --upgrade \
     faster-whisper \
     instagrapi \
     "moviepy<2.0" \
+    playwright \
     tiktok-uploader \
     google-api-python-client \
     google-auth-oauthlib
 
-# Download Playwright Chromium (all OS shared libraries are already installed above)
-RUN python3 -m playwright install chromium
+# Download Playwright Chromium + all required OS shared libraries (libatk, libcups, libdrm, etc.)
+RUN python3 -m playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
 
 # Install headless OpenCV cleanly
 RUN rm -rf /usr/local/lib/python3*/dist-packages/cv2* \

@@ -5,6 +5,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -312,16 +313,19 @@ def load_netscape_cookies(cookies_path: Path) -> list:
     return list(deduped.values())
 
 
-def _is_bad_gateway_page(page, response) -> bool:
+def _is_bad_gateway_or_net_error(page, response) -> bool:
+    url_low = (page.url or "").lower()
+    if url_low.startswith("chrome-error://"):
+        return True
     status = response.status if response else 0
     if status >= 500:
         return True
     try:
         title = (page.title() or "").lower()
-        if "502" in title or "bad gateway" in title or "503" in title or "504" in title:
+        if any(k in title for k in ("502", "bad gateway", "503", "504", "isn't available", "can't be reached")):
             return True
         body = (page.locator("body").inner_text(timeout=2000) or "").lower()
-        if "502 bad gateway" in body or "504 gateway" in body:
+        if any(k in body for k in ("502 bad gateway", "504 gateway", "err_name_not_resolved", "err_internet_disconnected")):
             return True
     except Exception:
         pass
@@ -339,7 +343,7 @@ def accept_tiktok_cookie_banner(page):
             allow_btn = frame.locator("button:has-text('Allow all')").first
             if allow_btn.count() > 0 and allow_btn.is_visible():
                 allow_btn.click(timeout=3000, force=True)
-                page.wait_for_timeout(1500)
+                page.wait_for_timeout(1200)
                 return
         except Exception:
             pass
@@ -364,7 +368,7 @@ def accept_tiktok_cookie_banner(page):
                 }"""
             )
             if clicked:
-                page.wait_for_timeout(1500)
+                page.wait_for_timeout(1200)
                 return
         except Exception:
             pass
@@ -373,7 +377,7 @@ def accept_tiktok_cookie_banner(page):
 def _select_video_still_visible(page) -> bool:
     for frame in _all_frames(page):
         try:
-            btn = frame.locator("button:has-text('Select video')").first
+            btn = frame.locator("button:has-text('Select video'), [data-e2e='select_video_button']").first
             if btn.count() > 0 and btn.is_visible():
                 return True
         except Exception:
@@ -381,32 +385,154 @@ def _select_video_still_visible(page) -> bool:
     return False
 
 
-def attach_video_to_tiktok(page, video_path: Path) -> str:
-    """Attaches the video across all frames via video file input or native file chooser."""
-    for selector in ("input[type='file'][accept*='video']", "input[type='file']"):
+def attach_video_to_tiktok(page, video_path: Path, timeout_sec: int = 45) -> str:
+    """Polls until TikTok Studio's React dropzone mounts, then attaches the video."""
+    deadline = time.time() + timeout_sec
+
+    while time.time() < deadline:
+        accept_tiktok_cookie_banner(page)
+
+        if "/login" in page.url.lower():
+            raise RuntimeError("Redirected to TikTok login page — refresh data/auth/tiktok_cookies.txt.")
+
+        for selector in (
+            "input[type='file'][accept*='video']",
+            "input[type='file'][accept*='mp4']",
+            "input[type='file']",
+        ):
+            for frame in _all_frames(page):
+                try:
+                    loc = frame.locator(selector)
+                    count = loc.count()
+                    for idx in range(count):
+                        inp = loc.nth(idx)
+                        accept_attr = (inp.get_attribute("accept") or "").lower()
+                        if "image" in accept_attr and "video" not in accept_attr:
+                            continue
+                        inp.set_input_files(str(video_path))
+                        page.wait_for_timeout(3000)
+                        if not _select_video_still_visible(page):
+                            return f"direct input ({selector} #{idx})"
+                except Exception:
+                    continue
+
         for frame in _all_frames(page):
             try:
-                loc = frame.locator(selector)
-                if loc.count() > 0:
-                    loc.first.set_input_files(str(video_path))
-                    page.wait_for_timeout(3000)
+                select_btn = frame.locator(
+                    "button:has-text('Select video'), [data-e2e='select_video_button']"
+                ).first
+                if select_btn.count() > 0 and select_btn.is_visible():
+                    with page.expect_file_chooser(timeout=10000) as fc_info:
+                        select_btn.click(force=True)
+                    fc_info.value.set_files(str(video_path))
+                    page.wait_for_timeout(2500)
                     if not _select_video_still_visible(page):
-                        return f"direct input ({selector})"
+                        return "file chooser (Select video button)"
             except Exception:
                 continue
 
-    for frame in _all_frames(page):
-        try:
-            select_btn = frame.locator("button:has-text('Select video')").first
-            if select_btn.count() > 0 and select_btn.is_visible():
-                with page.expect_file_chooser(timeout=12000) as fc_info:
-                    select_btn.click(force=True)
-                fc_info.value.set_files(str(video_path))
-                return "file chooser (Select video button)"
-        except Exception:
-            continue
+        page.wait_for_timeout(1500)
 
-    raise RuntimeError("No usable video file input or 'Select video' button found in any frame.")
+    page_title = ""
+    try:
+        page_title = page.title()
+    except Exception:
+        pass
+    raise RuntimeError(
+        f"Timed out ({timeout_sec}s) waiting for TikTok Studio dropzone (title='{page_title}')."
+    )
+
+
+def _clear_lexical_editor(page, active_editor, editor_box: dict, video_stem: str):
+    """Focuses the caption box and clears TikTok's auto-filled filename text."""
+    click_x = editor_box["x"] + min(28.0, editor_box["width"] / 3.0)
+    click_y = editor_box["y"] + min(18.0, editor_box["height"] / 2.0)
+
+    for _ in range(3):
+        try:
+            active_editor.click(force=True, timeout=3000)
+        except Exception:
+            page.mouse.click(click_x, click_y)
+        page.wait_for_timeout(250)
+        page.keyboard.press("Control+a")
+        page.wait_for_timeout(120)
+        page.keyboard.press("Backspace")
+        page.keyboard.press("Delete")
+        page.wait_for_timeout(250)
+
+        try:
+            cur = (active_editor.inner_text(timeout=1500) or "").strip()
+        except Exception:
+            cur = ""
+        if not cur or (video_stem and video_stem not in cur and len(cur) < 3):
+            break
+
+
+def fill_tiktok_caption(page, active_editor, editor_box: dict, caption: str, video_stem: str):
+    """Populates TikTok Studio's Lexical editor so React commits the description state."""
+    clean_caption = caption.strip()
+    if not clean_caption:
+        return
+
+    first_token = clean_caption.splitlines()[0][:16].strip()
+    _clear_lexical_editor(page, active_editor, editor_box, video_stem)
+
+    # 1. Primary path: Native ClipboardEvent('paste') — Lexical parses newlines & #hashtags
+    #    directly into React state without opening the hashtag autocomplete popup.
+    try:
+        active_editor.evaluate(
+            """(el, text) => {
+                el.focus();
+                const dt = new DataTransfer();
+                dt.setData('text/plain', text);
+                const ev = new ClipboardEvent('paste', {
+                    clipboardData: dt,
+                    bubbles: true,
+                    cancelable: true
+                });
+                el.dispatchEvent(ev);
+            }""",
+            clean_caption,
+        )
+        page.wait_for_timeout(900)
+    except Exception as e:
+        log_warn(f"[UPLOAD][TIKTOK] Clipboard paste injection fallback ({e})...")
+
+    try:
+        current_text = (active_editor.inner_text(timeout=2000) or "").strip()
+    except Exception:
+        current_text = ""
+
+    # 2. Fallback path: Real keystroke typing with Escape guards for hashtag popups
+    if not first_token or first_token not in current_text:
+        log_info("[UPLOAD][TIKTOK] Using keystroke typing fallback for caption...")
+        _clear_lexical_editor(page, active_editor, editor_box, video_stem)
+        lines = clean_caption.splitlines()
+        for idx, line in enumerate(lines):
+            if line:
+                page.keyboard.type(line, delay=18)
+                if "#" in line:
+                    page.wait_for_timeout(350)
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(150)
+            if idx < len(lines) - 1:
+                page.keyboard.press("Enter")
+                page.wait_for_timeout(150)
+        page.wait_for_timeout(600)
+
+    # 3. Verify the editor actually holds the description before posting
+    try:
+        final_text = (active_editor.inner_text(timeout=2000) or "").strip()
+    except Exception:
+        final_text = ""
+
+    if not final_text or (video_stem and final_text == video_stem):
+        raise RuntimeError(
+            f"TikTok caption box failed to update (content='{final_text[:60]}')."
+        )
+
+    first_line_preview = final_text.splitlines()[0][:55]
+    log_info(f"[UPLOAD][TIKTOK] Caption verified ({len(final_text)} chars): '{first_line_preview}'")
 
 
 def upload_to_tiktok(video_path: Path, caption: str) -> bool:
@@ -452,6 +578,7 @@ def upload_to_tiktok(video_path: Path, caption: str) -> bool:
         context = browser.new_context(
             viewport={"width": 1366, "height": 900},
             locale="en-US",
+            permissions=["clipboard-read", "clipboard-write"],
             user_agent=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -493,13 +620,22 @@ def upload_to_tiktok(video_path: Path, caption: str) -> bool:
             loaded_upload_page = False
             for attempt in range(6):
                 target_url = upload_urls[attempt % len(upload_urls)]
-                resp = page.goto(target_url, wait_until="domcontentloaded", timeout=90000)
+                try:
+                    resp = page.goto(target_url, wait_until="domcontentloaded", timeout=90000)
+                except Exception as nav_err:
+                    log_warn(
+                        f"[UPLOAD][TIKTOK] Navigation error on {target_url} ({nav_err}) — "
+                        f"retrying ({attempt + 1}/6)..."
+                    )
+                    page.wait_for_timeout(4000)
+                    continue
+
                 page.wait_for_timeout(4500)
 
-                if _is_bad_gateway_page(page, resp):
-                    status = resp.status if resp else 502
+                if _is_bad_gateway_or_net_error(page, resp):
+                    status = resp.status if resp else "NET_ERR"
                     log_warn(
-                        f"[UPLOAD][TIKTOK] HTTP {status} (Bad Gateway) on {target_url} — "
+                        f"[UPLOAD][TIKTOK] Page error ({status}) on {target_url} — "
                         f"retrying next endpoint ({attempt + 1}/6)..."
                     )
                     page.wait_for_timeout(4000)
@@ -511,7 +647,7 @@ def upload_to_tiktok(video_path: Path, caption: str) -> bool:
             if not loaded_upload_page:
                 page.screenshot(path=str(debug_screenshot))
                 log_error(
-                    "[UPLOAD][TIKTOK] FAILED: TikTok returned 502 Bad Gateway across all upload endpoints."
+                    "[UPLOAD][TIKTOK] FAILED: TikTok returned 502/network error across all upload endpoints."
                 )
                 return False
 
@@ -523,12 +659,14 @@ def upload_to_tiktok(video_path: Path, caption: str) -> bool:
                 )
                 return False
 
-            accept_tiktok_cookie_banner(page)
-            method = attach_video_to_tiktok(page, video_path)
+            method = attach_video_to_tiktok(page, video_path, timeout_sec=45)
             log_info(f"[UPLOAD][TIKTOK] Attached '{video_path.name}' via {method}, waiting for editor...")
 
             def find_visible_editor():
                 selectors = [
+                    "[data-e2e='caption-input'] [contenteditable='true']",
+                    ".caption-editor [data-lexical-editor='true']",
+                    ".caption-editor [contenteditable='true']",
                     "[data-lexical-editor='true']",
                     ".public-DraftEditor-content",
                     "div[contenteditable='true']",
@@ -571,7 +709,7 @@ def upload_to_tiktok(video_path: Path, caption: str) -> bool:
                                 page.wait_for_timeout(2500)
                                 retry_btn.click(force=True)
                                 page.wait_for_timeout(3000)
-                                attach_video_to_tiktok(page, video_path)
+                                attach_video_to_tiktok(page, video_path, timeout_sec=25)
                             break
                     except Exception:
                         continue
@@ -582,24 +720,7 @@ def upload_to_tiktok(video_path: Path, caption: str) -> bool:
                 raise RuntimeError("Could not find a visible caption editor box in any frame on TikTok Studio.")
 
             page.wait_for_timeout(1500)
-            page.mouse.click(
-                editor_box["x"] + (editor_box["width"] / 2.0),
-                editor_box["y"] + (editor_box["height"] / 2.0),
-            )
-            page.wait_for_timeout(300)
-            page.keyboard.press("Control+a")
-            page.keyboard.press("Backspace")
-            page.wait_for_timeout(300)
-
-            lines = caption.splitlines()
-            for idx, line in enumerate(lines):
-                if line:
-                    page.keyboard.insert_text(line)
-                if idx < len(lines) - 1:
-                    page.keyboard.press("Shift+Enter")
-
-            page.wait_for_timeout(800)
-            page.keyboard.press("Escape")
+            fill_tiktok_caption(page, active_editor, editor_box, caption, video_path.stem)
 
             def find_ready_post_button():
                 for frame in _all_frames(page):
@@ -778,6 +899,7 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> bool:
         log_error(f"[UPLOAD][YT] FAILED: Missing credentials file {token_path}")
         return False
 
+    from google.auth.exceptions import TransportError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
@@ -786,29 +908,45 @@ def upload_to_youtube(video_path: Path, title: str, description: str) -> bool:
     creds = Credentials.from_authorized_user_file(
         str(token_path), ["https://www.googleapis.com/auth/youtube.upload"]
     )
-    if creds.expired and creds.refresh_token:
-        creds.refresh(Request())
-        token_path.write_text(creds.to_json(), encoding="utf-8")
 
-    youtube = build("youtube", "v3", credentials=creds)
-    body = {
-        "snippet": {
-            "title": title,
-            "description": description,
-            "categoryId": "20",
-        },
-        "status": {
-            "privacyStatus": YT_PRIVACY,
-            "selfDeclaredMadeForKids": False,
-        },
-    }
-    media = MediaFileUpload(str(video_path), chunksize=-1, resumable=True)
-    request = youtube.videos().insert(
-        part="snippet,status", body=body, media_body=media
-    )
-    response = request.execute()
-    log_ok(f"[UPLOAD][YT] Published Short https://youtu.be/{response.get('id')}")
-    return True
+    last_err = None
+    for attempt in range(4):
+        try:
+            if creds.expired and creds.refresh_token:
+                creds.refresh(Request())
+                token_path.write_text(creds.to_json(), encoding="utf-8")
+
+            youtube = build("youtube", "v3", credentials=creds)
+            body = {
+                "snippet": {
+                    "title": title,
+                    "description": description,
+                    "categoryId": "20",
+                },
+                "status": {
+                    "privacyStatus": YT_PRIVACY,
+                    "selfDeclaredMadeForKids": False,
+                },
+            }
+            media = MediaFileUpload(str(video_path), chunksize=-1, resumable=True)
+            request = youtube.videos().insert(
+                part="snippet,status", body=body, media_body=media
+            )
+            response = request.execute()
+            log_ok(f"[UPLOAD][YT] Published Short https://youtu.be/{response.get('id')}")
+            return True
+        except (TransportError, OSError, socket.gaierror, TimeoutError) as e:
+            last_err = e
+            if attempt < 3:
+                wait_s = 3 * (2 ** attempt)
+                log_warn(
+                    f"[UPLOAD][YT] Temporary network/DNS error ({e}) — "
+                    f"retrying in {wait_s}s ({attempt + 1}/4)..."
+                )
+                time.sleep(wait_s)
+            else:
+                raise last_err
+    return False
 
 
 def is_file_ready(path: Path) -> bool:
@@ -832,6 +970,7 @@ class UploadManager:
     def __init__(self):
         self.next_upload_ts = 0.0
         self.last_logged_wait = 0.0
+        self.yt_paused_until = 0.0
         if ENABLE_UPLOAD:
             threading.Thread(target=self._watch_upload_folder, daemon=True).start()
             log_info(
@@ -917,15 +1056,26 @@ class UploadManager:
                     time.sleep(min(wait_needed, 10.0))
                     continue
 
+                yt_active = UPLOAD_YOUTUBE and (time.time() >= self.yt_paused_until)
                 enabled_platforms = []
                 if UPLOAD_TIKTOK:
                     enabled_platforms.append("tiktok")
-                if UPLOAD_YOUTUBE:
+                if yt_active:
                     enabled_platforms.append("youtube")
                 if UPLOAD_INSTAGRAM:
                     enabled_platforms.append("instagram")
 
                 if not enabled_platforms:
+                    if UPLOAD_YOUTUBE and time.time() < self.yt_paused_until:
+                        if (now - self.last_logged_wait) >= 300:
+                            mins_left = int((self.yt_paused_until - time.time()) / 60)
+                            log_info(
+                                f"[UPLOAD] YouTube paused due to daily upload cap (~{mins_left}m left) "
+                                "and no other platforms are enabled."
+                            )
+                            self.last_logged_wait = now
+                        time.sleep(30.0)
+                        continue
                     log_error("[UPLOAD] ERROR: All upload platforms are disabled in environment variables!")
                     time.sleep(30.0)
                     continue
@@ -948,14 +1098,22 @@ class UploadManager:
                         log_error(f"[UPLOAD][TIKTOK] UPLOAD FAILED for '{video_path.name}': {e}")
                         log_error(traceback.format_exc())
 
-                if UPLOAD_YOUTUBE and not done.get("youtube"):
+                if yt_active and not done.get("youtube"):
                     try:
                         if upload_to_youtube(video_path, meta["yt_title"], meta["yt_desc"]):
                             done["youtube"] = True
                             self._save_state(video_path, done)
                     except Exception as e:
-                        log_error(f"[UPLOAD][YT] UPLOAD FAILED for '{video_path.name}': {e}")
-                        log_error(traceback.format_exc())
+                        if "uploadLimitExceeded" in str(e):
+                            self.yt_paused_until = time.time() + (6 * 3600)
+                            enabled_platforms = [p for p in enabled_platforms if p != "youtube"]
+                            log_warn(
+                                "[UPLOAD][YT] Daily channel upload limit reached (uploadLimitExceeded) — "
+                                "pausing YouTube uploads for 6 hours so TikTok/IG can keep posting."
+                            )
+                        else:
+                            log_error(f"[UPLOAD][YT] UPLOAD FAILED for '{video_path.name}': {e}")
+                            log_error(traceback.format_exc())
 
                 if UPLOAD_INSTAGRAM and not done.get("instagram"):
                     try:

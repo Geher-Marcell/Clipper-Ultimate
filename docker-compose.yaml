@@ -1,34 +1,27 @@
 services:
-    live-clipper:
+    clipper:
         build: .
+        image: my-live-clipper:latest
         container_name: my-live-clipper
         restart: unless-stopped
-        shm_size: "1gb"
         dns:
             - 8.8.8.8
             - 1.1.1.1
         security_opt:
             - no-new-privileges:true
         environment:
-            - STREAM_URLS=https://www.twitch.tv/typicalgamer,https://www.twitch.tv/ishowspeed,https://www.twitch.tv/kaicenat,https://www.twitch.tv/ohnepixel,https://www.twitch.tv/xqc,https://www.twitch.tv/nickeh30
-            - SCORE_THRESHOLD=70
-            - WHISPER_MODEL=base.en
-            - CLIP_PRE_SECONDS=30
-            - CLIP_POST_SECONDS=0
-            - BURN_SUBTITLES=true
-            # Folder Auto-Upload Settings (watches /app/data/upload)
-            - ENABLE_UPLOAD=true
-            - UPLOAD_TIKTOK=true
-            - UPLOAD_YOUTUBE=true
-            - UPLOAD_INSTAGRAM=true
-            - YT_PRIVACY=public
-            - UPLOAD_MIN_MINUTES=25
-            - UPLOAD_MAX_MINUTES=35
-            - MIN_UPLOAD_INTERVAL_SEC=1800
+            - STREAM_URLS=${STREAM_URLS:-https://www.twitch.tv/typicalgamer,https://www.twitch.tv/ishowspeed,https://www.twitch.tv/kaicenat,https://www.twitch.tv/ohnepixel,https://www.twitch.tv/xqc,https://www.twitch.tv/nickeh30,https://www.twitch.tv/zackrawrr,https://www.twitch.tv/jynxzi,https://www.twitch.tv/ludwig}
+            - SCORE_THRESHOLD=${SCORE_THRESHOLD:-80}
+            - WHISPER_MODEL=${WHISPER_MODEL:-base.en}
+            - CLIP_PRE_SECONDS=${CLIP_PRE_SECONDS:-30}
+            - CLIP_POST_SECONDS=${CLIP_POST_SECONDS:-10}
+            - BURN_SUBTITLES=${BURN_SUBTITLES:-true}
+            - AUTO_ENQUEUE=${AUTO_ENQUEUE:-false}
+            - ONLY_GTA6=${ONLY_GTA6:-true}
+            - GAME_FILTER_REGEX=${GAME_FILTER_REGEX:-^Grand Theft Auto VI$}
         volumes:
             - ./data/clips:/app/data/clips
             - ./data/upload:/app/data/upload
-            - ./data/auth:/app/data/auth
         tmpfs:
             - /app/data/buffer:size=2G
         deploy:
@@ -38,3 +31,29 @@ services:
                         - driver: nvidia
                           count: 1
                           capabilities: [gpu]
+
+    uploader:
+        image: my-live-clipper:latest
+        container_name: my-live-uploader
+        command: ["python3", "-u", "/app/uploader.py"]
+        restart: unless-stopped
+        shm_size: "1gb"
+        dns:
+            - 8.8.8.8
+            - 1.1.1.1
+        security_opt:
+            - no-new-privileges:true
+        depends_on:
+            - clipper
+        environment:
+            - ENABLE_UPLOAD=${ENABLE_UPLOAD:-true}
+            - UPLOAD_TIKTOK=${UPLOAD_TIKTOK:-true}
+            - UPLOAD_YOUTUBE=${UPLOAD_YOUTUBE:-true}
+            - UPLOAD_INSTAGRAM=${UPLOAD_INSTAGRAM:-true}
+            - YT_PRIVACY=${YT_PRIVACY:-public}
+            - UPLOAD_MIN_MINUTES=${UPLOAD_MIN_MINUTES:-30}
+            - UPLOAD_MAX_MINUTES=${UPLOAD_MAX_MINUTES:-50}
+        volumes:
+            - ./data/clips:/app/data/clips:ro
+            - ./data/upload:/app/data/upload
+            - ./data/auth:/app/data/auth
